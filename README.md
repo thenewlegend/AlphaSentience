@@ -7,10 +7,6 @@
 
 This project is a SvelteKit application that provides an interactive chat interface powered by Google's Gemini AI. It allows users to query financial data through Alpha Vantage in natural language conversation, for example - "Give me a quick analysis of AAPL this week" and the bot retrieves the data and conduct the analysis without explicit instructions.
 
-<div align="center">
-  <img width="40%" alt="tech" src="https://github.com/user-attachments/assets/50c75eaa-33b6-4392-a000-3a64e83a1325" />
-</div>
-
 ## Features
 
 *   **AI-Powered Chat:** Engage in natural language conversations with a sophisticated AI model.
