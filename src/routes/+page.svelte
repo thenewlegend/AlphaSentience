@@ -1,15 +1,16 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { Chat } from '@ai-sdk/svelte';
-  import type { UIMessage } from 'ai';
+  import { onMount, tick } from 'svelte';
+  import { Chat } from '@ai-sdk/svelte'; // your existing SDK import
+  import type { UIMessage, UIMessagePart } from 'ai';
 
-  // SSR-safe: instantiate Chat only on the client (onMount)
+  // --- Chat client (SSR-safe instantiation) ---
   let chat: any = null;
   onMount(() => {
+    // instantiate the Chat client on the client only
     chat = new Chat({});
   });
 
-  // UI state
+  // --- UI state ---
   let input = '';
   let isSending = false;
   let isStreaming = false;
@@ -19,7 +20,7 @@
   let abortController: AbortController | null = null;
   let messagesContainer: HTMLDivElement | null = null;
 
-  // Helper: escape HTML for safe display (we convert \n to <br/> later)
+  // --- Helpers (rendering / safety) ---
   function escapeHtml(s: string) {
     if (!s) return '';
     return s
@@ -30,35 +31,46 @@
       .replaceAll("'", '&#39;');
   }
 
-  // Defensive streaming detection
+  function getMessageText(msg: UIMessage) {
+    if (!msg.parts) return '';
+    return msg.parts
+      .filter((p: UIMessagePart) => p.type === 'text')
+      .map((p: any) => p.text || '')
+      .join('');
+  }
+
   function isAssistantStreaming(msg: UIMessage) {
     if (msg.role !== 'assistant') return false;
     const lastPart = msg.parts?.[msg.parts.length - 1];
     if (!lastPart) return false;
+    // the SDK marks streaming in parts or meta — handle both as recommended in docs
     return !!(lastPart.streaming || (msg.meta && msg.meta.streaming));
   }
 
-  function getMessageText(msg: UIMessage) {
-    if (!msg.parts) return '';
-    return msg.parts.filter(p => p.type === 'text').map(p => p.text || '').join('');
-  }
-
-  // auto-scroll when messages update (only when chat is ready)
-  $: if (messagesContainer && chat) {
+  // --- Auto-scroll watcher (robust) ---
+  // Waits for the DOM update (tick) and uses requestAnimationFrame so scrolling happens
+  // after the browser render. This follows the SDK guidance for reacting to last message.
+  $: (async () => {
+    if (!messagesContainer || !chat) return;
+    const last = chat.messages?.[chat.messages.length - 1];
+    if (!last) return;
+    await tick();
     requestAnimationFrame(() => {
       messagesContainer.scrollTop = messagesContainer.scrollHeight;
     });
-  }
+  })();
 
+  // --- Sending flow (preserve your logic; add streaming wait & error handling) ---
   async function handleSend() {
     if (!input.trim() || !chat) return;
     errorMsg = null;
 
-    const uiMessage = {
+    const uiMessage: UIMessage = {
       role: 'user',
       parts: [{ type: 'text', text: input.trim() }],
       createdAt: Date.now(),
-    } as UIMessage;
+      // id will be generated client-side by the SDK unless you configured server-side IDs
+    } as unknown as UIMessage;
 
     lastUserMessage = uiMessage;
     isSending = true;
@@ -67,10 +79,10 @@
     abortController = new AbortController();
 
     try {
-      // The Chat.sendMessage API may accept options in some SDK versions (e.g. { signal }).
-      // If your installed SDK supports that, pass abortController.signal here.
+      // sendMessage may take options in newer SDK versions (e.g., { signal })
       const sendPromise = chat.sendMessage(uiMessage /*, { signal: abortController.signal } */);
 
+      // race abort with stream promise (preserve your abort behavior)
       await Promise.race([
         sendPromise,
         new Promise((_, reject) => {
@@ -79,12 +91,26 @@
       ]);
 
       progress = 35;
-      await waitForStreamToFinish();
+      await waitForStreamToFinish(); // ensures isStreaming accurately reflects streaming completion
       progress = 100;
       setTimeout(() => (progress = 0), 400);
     } catch (err: any) {
       if (err?.message === 'aborted') errorMsg = 'Generation stopped by user.';
       else errorMsg = String(err?.message ?? err) || 'Unknown error sending message';
+      // If the SDK appended a partial assistant message, you may choose to remove it on error.
+      // Example: remove incomplete assistant messages to keep UI consistent (see docs on error handling).
+      try {
+        if (chat?.messages) {
+          // remove last assistant if it's in 'streaming' state and error occurred
+          const last = chat.messages[chat.messages.length - 1];
+          if (last?.role === 'assistant' && isAssistantStreaming(last)) {
+            // SDK may provide setMessages or similar; do a defensive cleanup if available
+            if (typeof chat.removeMessage === 'function' && last.id) {
+              chat.removeMessage(last.id);
+            }
+          }
+        }
+      } catch (e) {}
     } finally {
       isSending = false;
       isStreaming = false;
@@ -135,7 +161,7 @@
 
   async function handleRetry() {
     if (!lastUserMessage) return;
-    input = lastUserMessage.parts?.map(p => p.text).join(' ') ?? '';
+    input = lastUserMessage.parts?.map((p: any) => p.text).join(' ') ?? '';
     await sleep(100);
     await handleSend();
   }
@@ -147,7 +173,53 @@
     }
   }
 
+  // --- UI helpers for rendering parts & tools ---
+  function renderPart(part: UIMessagePart, index: number) {
+    // text
+    if (part.type === 'text') {
+      return `<div>${escapeHtml(part.text || '').replace(/\n/g, '<br/>')}</div>`;
+    }
+
+    // images / media
+    if (part.type === 'file' && part.mediaType?.startsWith('image/')) {
+      // part.url is expected per SDK docs
+      return `<img src="${part.url}" alt="${escapeHtml(part.filename || 'image')}" style="max-width:320px;border-radius:8px"/>`;
+    }
+
+    // typed tool parts (tool-<name>) and dynamic-tool
+    if (typeof part.type === 'string' && (part.type.startsWith('tool-') || part.type === 'dynamic-tool')) {
+      // dynamic-tool rendering: show step state & input/output as JSON
+      const toolName = (part as any).toolName || part.type.replace(/^tool-/, '');
+      const state = (part as any).state || 'unknown';
+      const content = JSON.stringify(part, null, 2);
+      return `<div class="tool-part"><strong>Tool: ${escapeHtml(toolName)}</strong> <em>(${escapeHtml(state)})</em><pre>${escapeHtml(content)}</pre></div>`;
+    }
+
+    // data parts (streaming custom data) — reconcile by id
+    if (part.type && part.type.startsWith('data-')) {
+      return `<div class="data-part"><pre>${escapeHtml(JSON.stringify(part, null, 2))}</pre></div>`;
+    }
+
+    // fallback: show JSON for unknown part types
+    return `<div class="small">${escapeHtml(JSON.stringify(part))}</div>`;
+  }
+
+  // streaming indicator derived state
   $: streamingIndicator = isStreaming || isSending;
+
+  // --- optional: persistence helpers (follow docs for message persistence) ---
+  // The UI can call your API to save/load chats. The SDK provides toUIMessageStreamResponse
+  // hooks server-side which call onFinish for saving messages. See the docs for full server examples. :contentReference[oaicite:6]{index=6}
+  async function saveChatToServer(chatId: string) {
+    if (!chat) return;
+    try {
+      await fetch('/api/chat/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chatId, messages: chat.messages }),
+      });
+    } catch (e) { console.error('Failed to save chat', e); }
+  }
 </script>
 
 <style>
@@ -169,26 +241,21 @@
   pre.tool-json { white-space:pre-wrap; background:#0b1220; color:#e6eef7; padding:10px; border-radius:6px; margin-top:8px; font-size:13px; }
   .error { background:#fff4f6; color:#7b1d1d; padding:8px; border-radius:6px; margin-bottom:8px; border:1px solid #f3c7c9; }
   .small { font-size:13px; color:#65788d; }
+  .tool-part pre, .data-part pre { background:#f3f7fb; padding:8px; border-radius:6px; overflow:auto; }
 </style>
 
 <div class="chat-wrap">
-  <div class="messages" bind:this={messagesContainer}>
+  <div class="messages" bind:this={messagesContainer} role="log" aria-live="polite">
     {#if errorMsg}
       <div class="error">{errorMsg}</div>
     {/if}
 
     {#if chat}
       {#each chat.messages as msg (msg.id || msg.createdAt)}
-        <div class="message {msg.role === 'user' ? 'user' : 'assistant'}">
+        <div class="message {msg.role === 'user' ? 'user' : 'assistant'}" aria-label={msg.role}>
           <div class="body">
-            {#each msg.parts as part}
-              {#if part.type === 'text'}
-                <div>{@html escapeHtml(part.text).replace(/\n/g, '<br/>')}</div>
-              {:else if part.type && part.type.startsWith('tool')}
-                <pre class="tool-json">{JSON.stringify(part, null, 2)}</pre>
-              {:else}
-                <div class="small">{JSON.stringify(part)}</div>
-              {/if}
+            {#each msg.parts as part, i}
+              {@html renderPart(part, i)}
             {/each}
           </div>
 
@@ -201,6 +268,11 @@
                 <span> — done</span>
               {/if}
             {/if}
+
+            <!-- render metadata if present (e.g., token usage) -->
+            {#if msg.metadata?.totalUsage}
+              <div class="small">Tokens: {msg.metadata.totalUsage.totalTokens}</div>
+            {/if}
           </div>
         </div>
       {/each}
@@ -209,9 +281,9 @@
     {/if}
 
     {#if streamingIndicator}
-      <div class="message assistant">
+      <div class="message assistant" aria-hidden="true">
         <div style="display:flex;gap:8px;align-items:center">
-          <div class="spinner"></div>
+          <div class="spinner" aria-hidden="true"></div>
           <div class="small">Assistant is typing…</div>
         </div>
       </div>
@@ -233,10 +305,10 @@
       <div style="margin-left:auto" class="small">Shortcuts: Enter = send, Shift+Enter = newline</div>
     </div>
 
-    <form on:submit|preventDefault={handleSend} class="input-row">
+    <form on:submit|preventDefault={handleSend} class="input-row" aria-label="composer">
       <textarea
         bind:value={input}
-        placeholder="Ask about a stock (e.g. “Analyze AAPL for the last 7 days”)"
+        placeholder="Ask about a stock, call a tool, or type anything..."
         on:keydown={onKeydown}
         aria-label="Message"
       ></textarea>
