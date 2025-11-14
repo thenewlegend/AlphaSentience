@@ -3,13 +3,13 @@
   import { Chat } from '@ai-sdk/svelte';
   import type { UIMessage } from 'ai';
 
-  // SSR-safe: instantiate Chat on client only
+  // SSR-safe: instantiate Chat only on the client (onMount)
   let chat: any = null;
   onMount(() => {
-    chat = new Chat();
+    chat = new Chat({});
   });
 
-  // UI reactive state
+  // UI state
   let input = '';
   let isSending = false;
   let isStreaming = false;
@@ -19,7 +19,7 @@
   let abortController: AbortController | null = null;
   let messagesContainer: HTMLDivElement | null = null;
 
-  // Helper: HTML-escape
+  // Helper: escape HTML for safe display (we convert \n to <br/> later)
   function escapeHtml(s: string) {
     if (!s) return '';
     return s
@@ -30,7 +30,7 @@
       .replaceAll("'", '&#39;');
   }
 
-  // Helpers that reference chat must guard for chat existence
+  // Defensive streaming detection
   function isAssistantStreaming(msg: UIMessage) {
     if (msg.role !== 'assistant') return false;
     const lastPart = msg.parts?.[msg.parts.length - 1];
@@ -45,14 +45,15 @@
 
   // auto-scroll when messages update (only when chat is ready)
   $: if (messagesContainer && chat) {
-    setTimeout(() => {
+    requestAnimationFrame(() => {
       messagesContainer.scrollTop = messagesContainer.scrollHeight;
-    }, 0);
+    });
   }
 
   async function handleSend() {
     if (!input.trim() || !chat) return;
     errorMsg = null;
+
     const uiMessage = {
       role: 'user',
       parts: [{ type: 'text', text: input.trim() }],
@@ -66,7 +67,8 @@
     abortController = new AbortController();
 
     try {
-      // best-effort: sendMessage may accept options in your SDK version (e.g., { signal })
+      // The Chat.sendMessage API may accept options in some SDK versions (e.g. { signal }).
+      // If your installed SDK supports that, pass abortController.signal here.
       const sendPromise = chat.sendMessage(uiMessage /*, { signal: abortController.signal } */);
 
       await Promise.race([
@@ -121,6 +123,7 @@
       isStreaming = false;
       progress = 0;
     } else {
+      // fallback to SDK-provided cancel if available
       if ((chat as any)?.cancel) {
         try { (chat as any).cancel(); } catch (_) {}
       }
@@ -148,7 +151,6 @@
 </script>
 
 <style>
-  /* (same styles as earlier — minimal neutral theme) */
   .chat-wrap { max-width:900px; margin:24px auto; display:grid; grid-template-rows:1fr auto; height:calc(100vh - 120px); gap:12px; }
   .messages { background:#f8fafc; border:1px solid #e6eef7; padding:12px; border-radius:8px; overflow:auto; }
   .message { padding:10px; margin-bottom:10px; border-radius:8px; display:flex; flex-direction:column; }
@@ -189,6 +191,7 @@
               {/if}
             {/each}
           </div>
+
           <div class="meta">
             <span>{new Date(msg.createdAt || Date.now()).toLocaleString()}</span>
             {#if msg.role === 'assistant'}

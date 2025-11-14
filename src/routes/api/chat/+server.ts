@@ -1,5 +1,6 @@
 // src/routes/api/chat/+server.ts
-// Robust Gemini + AlphaVantage integration with MCP-if-available, fallback-to-REST tools.
+// Gemini + AlphaVantage integration with MCP-if-available, fallback-to-REST tools.
+// Returns a streaming UI response compatible with @ai-sdk/svelte Chat client.
 import { json } from '@sveltejs/kit';
 import { streamText, convertToModelMessages, tool, stepCountIs } from 'ai';
 import type { UIMessage } from 'ai';
@@ -7,66 +8,59 @@ import { z } from 'zod';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { GOOGLE_GENERATIVE_AI_API_KEY, ALPHA_MCP_URL, ALPHA_VANTAGE_API_KEY } from '$env/static/private';
 
+// Server-side provider factory
 const google = createGoogleGenerativeAI({
   apiKey: GOOGLE_GENERATIVE_AI_API_KEY,
 });
 
-// helper to create a provider-backed model instance
+// helper to create provider-backed model instance
 function geminiModel(id = 'gemini-2.5-flash') {
   return google(id);
 }
 
 /**
- * Build fallback REST tools for Alpha Vantage in case @ai-sdk/mcp is not installed.
- * We implement a small subset: GLOBAL_QUOTE and TIME_SERIES_DAILY (compact)
+ * REST fallback tools for Alpha Vantage (if @ai-sdk/mcp is not installed).
+ * Implemented: GLOBAL_QUOTE, TIME_SERIES_DAILY, SYMBOL_SEARCH.
  */
 function makeAlphaVantageRestTools(apiKey?: string) {
-  // input schemas
-  const symbolSchema = z.object({ symbol: z.string().min(1).describe('Ticker symbol, e.g. AAPL') });
+  const symbolSchema = z.object({ symbol: z.string().min(1).describe('Ticker symbol') });
   const seriesSchema = z.object({
-    symbol: z.string().min(1).describe('Ticker symbol, e.g. AAPL'),
+    symbol: z.string().min(1).describe('Ticker symbol'),
     outputsize: z.enum(['compact', 'full']).optional().describe('compact = last 100 days; full = full history'),
   });
 
-  // helper fetch
   async function fetchAV(params: Record<string, string>) {
     if (!apiKey) throw new Error('Missing ALPHA_VANTAGE_API_KEY for REST fallback tools');
     const url = new URL('https://www.alphavantage.co/query');
-    for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+    Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
     url.searchParams.set('apikey', apiKey);
     const res = await fetch(url.toString());
     if (!res.ok) {
       const text = await res.text();
       throw new Error(`AlphaVantage HTTP ${res.status}: ${text}`);
     }
-    const data = await res.json();
-    return data;
+    return res.json();
   }
 
   return {
-    // GLOBAL_QUOTE -> realtime quote summary
     global_quote: tool({
-      description: 'Get latest quote for a symbol (Alpha Vantage GLOBAL_QUOTE). Returns structured quote info.',
+      description: 'Get latest quote (Alpha Vantage GLOBAL_QUOTE).',
       inputSchema: symbolSchema,
       execute: async ({ symbol }) => {
         const data = await fetchAV({ function: 'GLOBAL_QUOTE', symbol });
-        // Alpha Vantage returns { "Global Quote": { "01. symbol": "AAPL", ... } }
         return { raw: data, normalized: data['Global Quote'] ?? data };
       },
     }),
-    // TIME_SERIES_DAILY -> daily series (compact/full)
     time_series_daily: tool({
-      description: 'Get daily time series for a symbol (Alpha Vantage TIME_SERIES_DAILY).',
+      description: 'Get daily time series (Alpha Vantage TIME_SERIES_DAILY).',
       inputSchema: seriesSchema,
       execute: async ({ symbol, outputsize = 'compact' }) => {
         const data = await fetchAV({ function: 'TIME_SERIES_DAILY', symbol, outputsize });
-        const series = data['Time Series (Daily)'] ?? data['Time Series (Daily)'] ?? data;
-        return { raw: data, timeSeries: series };
+        return { raw: data, timeSeries: data['Time Series (Daily)'] ?? data };
       },
     }),
-    // SYMBOL_SEARCH -> symbol search helper
     symbol_search: tool({
-      description: 'Search for symbol by keywords (Alpha Vantage SYMBOL_SEARCH).',
+      description: 'Search symbols (Alpha Vantage SYMBOL_SEARCH).',
       inputSchema: z.object({ keywords: z.string().min(1) }),
       execute: async ({ keywords }) => {
         const data = await fetchAV({ function: 'SYMBOL_SEARCH', keywords });
@@ -77,26 +71,24 @@ function makeAlphaVantageRestTools(apiKey?: string) {
 }
 
 export async function POST({ request }) {
-  // sanity env checks
+  // Basic env checks
   if (!GOOGLE_GENERATIVE_AI_API_KEY) {
     return json({ ok: false, error: 'Missing GOOGLE_GENERATIVE_AI_API_KEY' }, { status: 500 });
   }
 
-  // parse body safely
+  // Parse incoming UI messages (defensive)
   const payload = (await request.json().catch(() => ({}))) as { messages?: UIMessage[] };
   const messages = Array.isArray(payload.messages) ? payload.messages : [];
 
-  // Attempt to load MCP client and tools dynamically.
-  // If @ai-sdk/mcp is not installed or fails, fall back to explicit REST tools.
   let tools: Record<string, any> | undefined;
   let mcpClient: { close?: () => Promise<void> } | undefined;
 
   try {
-    // dynamic import to avoid module-not-found at build-time when not installed
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    // Attempt dynamic import of MCP adapter. This avoids hard failure when the package is not installed.
+    // The MCP docs recommend HTTP or SSE transports and closing the client after stream finishes. :contentReference[oaicite:5]{index=5}
     const mcpModule = await import('@ai-sdk/mcp').catch(() => null);
+
     if (mcpModule && typeof mcpModule.experimental_createMCPClient === 'function' && ALPHA_MCP_URL) {
-      // create MCP client using HTTP transport
       mcpClient = await mcpModule.experimental_createMCPClient({
         transport: {
           type: 'http',
@@ -104,42 +96,37 @@ export async function POST({ request }) {
         },
       });
 
-      // retrieve tools from MCP server (discovery mode)
-      // many MCP servers list many tools — optionally filter on client side if needed
-      tools = await mcpClient.tools?.() ?? undefined;
+      // Schema-discovery: fetch available tools from MCP server (can be filtered by category).
+      tools = await mcpClient.tools?.();
     } else {
-      // MCP module missing or ALPHA_MCP_URL not set — fallback to REST
+      // Fallback to REST tools (works without MCP adapter)
       tools = makeAlphaVantageRestTools(ALPHA_VANTAGE_API_KEY);
     }
-  } catch (e) {
-    // fallback to REST tools on any error
+  } catch (err) {
+    // On any error using MCP, fallback to REST tools
     tools = makeAlphaVantageRestTools(ALPHA_VANTAGE_API_KEY);
   }
 
-  // Final guard: if no tools available, at least set empty object so model can still reply.
   tools = tools ?? {};
 
-  // Build streamText call. We use a modest stepCount to allow multi-step tool calls.
+  // Stream the model response and expose tools so model can call them. Close MCP client on finish.
   const result = streamText({
     model: geminiModel('gemini-2.5-flash'),
     messages: convertToModelMessages(messages),
     tools,
     stopWhen: stepCountIs(5),
     providerOptions: {
-      google: {
-        thinkingConfig: { thinkingBudget: 8192, includeThoughts: false },
-      },
+      google: { thinkingConfig: { thinkingBudget: 8192, includeThoughts: false } },
     },
     onFinish: async () => {
-      // close MCP client if used
       try {
         if (mcpClient?.close) await mcpClient.close();
       } catch (_) {
-        // swallow
+        // ignore
       }
     },
   });
 
-  // streamable response compatible with the ai-sdk/svelte Chat client
+  // Return the streaming UI-compatible response (the Svelte Chat client expects this). :contentReference[oaicite:6]{index=6}
   return result.toUIMessageStreamResponse();
 }
