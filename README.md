@@ -2,7 +2,7 @@
 ### AI Stock Chatbot
 
 <div align="center">
-  <img width="40%" alt="Alpha" src="https://github.com/user-attachments/assets/219a705a-9351-4f89-8cab-6ca0c4ce77ad" />
+  <img width="60%" alt="Alpha" src="https://github.com/user-attachments/assets/219a705a-9351-4f89-8cab-6ca0c4ce77ad" />
 </div>
 
 This project is a SvelteKit application that provides an interactive chat interface powered by Google's Gemini AI. It allows users to query financial data through Alpha Vantage in natural language conversation, for example - "Give me a quick analysis of AAPL this week" and the bot retrieves the data and conduct the analysis without explicit instructions.
